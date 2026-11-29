@@ -14,6 +14,7 @@ import mimetypes
 import os
 import re
 import sys
+import threading
 import traceback
 import urllib.error
 import urllib.parse
@@ -61,6 +62,27 @@ class AppState:
         )
         self.agent = Agent(self.config, self.store, self.registry)
         self.registry.agent = self.agent
+        self._cancel_lock = threading.Lock()
+        self._cancels: Dict[str, threading.Event] = {}
+
+    def begin_cancel(self, sid: str) -> threading.Event:
+        event = threading.Event()
+        with self._cancel_lock:
+            self._cancels[sid] = event
+        return event
+
+    def request_cancel(self, sid: str) -> bool:
+        with self._cancel_lock:
+            event = self._cancels.get(sid)
+        if not event:
+            return False
+        event.set()
+        return True
+
+    def end_cancel(self, sid: str, event: threading.Event) -> None:
+        with self._cancel_lock:
+            if self._cancels.get(sid) is event:
+                self._cancels.pop(sid, None)
 
     def _load_config(self) -> Dict[str, Any]:
         config = dict(DEFAULT_CONFIG)
@@ -263,6 +285,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.state.plugins.reload()
                 self.state.mcp.reload()
                 return self._json({"ok": True})
+            if route == "/api/stop":
+                return self._stop()
             if route == "/api/chat":
                 return self._chat()
             return self._error("Not found", 404)
@@ -365,6 +389,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._error(f"Kết nối thất bại: {exc}", 502)
 
+    def _stop(self) -> None:
+        body = self._read_json()
+        sid = str(body.get("session_id") or "")
+        stopped = self.state.request_cancel(sid) if sid else False
+        return self._json({"ok": True, "stopped": stopped})
+
     def _chat(self) -> None:
         body = self._read_json()
         sid = str(body.get("session_id") or "")
@@ -375,6 +405,7 @@ class Handler(BaseHTTPRequestHandler):
         attachments = body.get("attachments") or []
         if not text and not attachments:
             return self._error("Hãy nhập nội dung hoặc đính kèm file")
+        cancel = self.state.begin_cancel(sid)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-transform")
@@ -382,14 +413,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         self.close_connection = True
-        for event in self.state.agent.run(session, text, attachments):
-            payload = json.dumps(event, ensure_ascii=False)
-            try:
-                self.wfile.write(("event: " + str(event.get("type", "message")) + "\n" +
-                                  "data: " + payload + "\n\n").encode("utf-8"))
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                break
+        try:
+            for event in self.state.agent.run(session, text, attachments, cancel=cancel):
+                if cancel.is_set():
+                    break
+                payload = json.dumps(event, ensure_ascii=False)
+                try:
+                    self.wfile.write(("event: " + str(event.get("type", "message")) + "\n" +
+                                      "data: " + payload + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    cancel.set()
+                    break
+        finally:
+            self.state.end_cancel(sid, cancel)
 
     # ---------------------------------------------------------------- DELETE
     def do_DELETE(self) -> None:

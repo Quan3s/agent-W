@@ -135,7 +135,28 @@
     });
   }
 
+  function stopAgent(silent = false) {
+    const controller = state.controller;
+    if (!controller) return;
+    const sessionId = state.session?.id;
+    state.controller = null;
+    state.busy = false;
+    controller.abort();
+    updateSendButton();
+    // Also cancel the generation server-side so the old chat really stops.
+    if (sessionId) {
+      fetch('/api/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+    if (!silent) toast('Đã dừng agent');
+  }
+
   async function newChat(select = true) {
+    stopAgent(true);
     const data = await api('/api/session/new', {
       method: 'POST',
       body: JSON.stringify({ title: 'New chat' }),
@@ -148,6 +169,9 @@
   }
 
   async function loadSession(id) {
+    // Only one agent runs at a time: switching chats stops the previous one and
+    // resets the composer button for the newly selected session.
+    if (!state.controller || state.session?.id !== id) stopAgent(true);
     const data = await api('/api/session/' + id);
     state.session = data.session;
     try {
@@ -281,6 +305,8 @@
     state.liveRaw = '';
     state.liveThought = '';
     state.toolCards.clear();
+    const controller = new AbortController();
+    state.controller = controller;
     state.busy = true;
     updateSendButton();
 
@@ -289,6 +315,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session_id: sessionId, text, attachments }),
+        signal: controller.signal,
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -310,18 +337,24 @@
       }
       if (buffer.trim()) handleSSEChunk(buffer);
     } catch (err) {
-      const banner = document.createElement('div');
-      banner.className = 'error-banner';
-      banner.textContent = 'Lỗi: ' + err.message;
-      live.insertBefore(banner, live.querySelector('.md'));
+      if (err.name !== 'AbortError') {
+        const banner = document.createElement('div');
+        banner.className = 'error-banner';
+        banner.textContent = 'Lỗi: ' + err.message;
+        live.insertBefore(banner, live.querySelector('.md'));
+      }
     } finally {
-      state.busy = false;
-      state.live = null;
-      state.controller = null;
+      if (state.controller === controller) {
+        state.busy = false;
+        state.controller = null;
+      }
+      if (state.live === live) state.live = null;
       updateSendButton();
       live.querySelector('.md')?.classList.remove('cursor');
       live.querySelector('.live-status')?.remove();
-      await loadSession(sessionId);
+      // Switching chats mid-run must not pull the old conversation back into view.
+      if (state.session?.id === sessionId) await loadSession(sessionId);
+      else await loadSessions().catch(() => {});
       scrollBottom(true);
     }
   }
@@ -477,6 +510,8 @@
     const btn = $('#sendBtn');
     btn.disabled = !state.busy && !$('#prompt').value.trim() && !state.pendingFiles.length;
     btn.classList.toggle('stop', state.busy);
+    btn.title = state.busy ? 'Stop agent' : 'Send message';
+    btn.setAttribute('aria-label', btn.title);
     btn.innerHTML = state.busy ? icon('stop') : icon('send');
   }
 
@@ -817,9 +852,13 @@
 
   /* ---------------------------------------------------------------- events */
   function bind() {
-    $('#newChatBtn').addEventListener('click', () => newChat());
+    $('#newChatBtn').addEventListener('click', () => newChat(true));
     $('#searchInput').addEventListener('input', renderSessionList);
-    $('#sendBtn').addEventListener('click', submit);
+    $('#sendBtn').addEventListener('click', () => {
+      // Same button: send when idle, stop the running agent when busy.
+      if (state.busy) stopAgent();
+      else submit();
+    });
     $('#prompt').addEventListener('input', () => {
       autoGrow();
       updateSendButton();

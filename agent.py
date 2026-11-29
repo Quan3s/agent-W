@@ -12,11 +12,16 @@ from __future__ import annotations
 import datetime
 import json
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
+
+
+class AgentCancelled(Exception):
+    """Raised when the user stops the agent while it is streaming or using tools."""
 
 
 OPENERS = ["<think>", "<thinking>", "<reasoning>", "<scratchpad>"]
@@ -221,7 +226,8 @@ class Agent:
         rest = [m for m in out if m.get("role") != "system"]
         return system + rest[-24:]
 
-    def stream_once(self, messages: List[Dict[str, Any]], use_tools: bool = True) -> Dict[str, Any]:
+    def stream_once(self, messages: List[Dict[str, Any]], use_tools: bool = True,
+                    cancel: Optional[threading.Event] = None) -> Dict[str, Any]:
         """One LLM round trip. Returns aggregated text/reasoning/tool_calls/usage."""
         model = str(self.config.get("model") or "").strip()
         if not model:
@@ -276,6 +282,8 @@ class Agent:
         resp = None
         last_error = ""
         for index, attempt in enumerate(variants):
+            if cancel is not None and cancel.is_set():
+                raise AgentCancelled()
             try:
                 resp = self._post(attempt)
                 result["legacy_repair"] = index == len(variants) - 1
@@ -311,7 +319,7 @@ class Agent:
                 else:
                     raise RuntimeError("API trả về dữ liệu không phải SSE: " + raw[:500])
             else:
-                chunks = self._iter_sse(resp)
+                chunks = self._iter_sse(resp, cancel=cancel)
 
             for chunk in chunks:
                 if not isinstance(chunk, dict):
@@ -379,9 +387,11 @@ class Agent:
         return result
 
     @staticmethod
-    def _iter_sse(resp) -> Iterator[Dict[str, Any]]:
+    def _iter_sse(resp, cancel: Optional[threading.Event] = None) -> Iterator[Dict[str, Any]]:
         data_lines: List[str] = []
         for raw in resp:
+            if cancel is not None and cancel.is_set():
+                raise AgentCancelled()
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line == "":
                 if data_lines:
@@ -419,8 +429,12 @@ class Agent:
 
     # -------------------------------------------------------------- main loop
     def run(self, session: Dict[str, Any], text: str,
-            attachments: Optional[List[Dict[str, Any]]] = None) -> Iterator[Dict[str, Any]]:
+            attachments: Optional[List[Dict[str, Any]]] = None,
+            cancel: Optional[threading.Event] = None) -> Iterator[Dict[str, Any]]:
         attachments = attachments or []
+
+        def stopped() -> bool:
+            return cancel is not None and cancel.is_set()
         user_msg: Dict[str, Any] = {"role": "user", "content": text, "attachments": attachments}
         self.store.append(session, user_msg)
         session["model"] = str(self.config.get("model") or "")
@@ -437,6 +451,8 @@ class Agent:
         legacy_mode = bool(session.get("legacy_repair"))
         try:
             for iteration in range(max_iter):
+                if stopped():
+                    raise AgentCancelled()
                 used_iteration = iteration + 1
                 messages = self.build_messages(session)
                 if legacy_mode:
@@ -444,7 +460,7 @@ class Agent:
                 status_text = "Đang suy nghĩ…" if iteration == 0 else f"Đang chạy tool (vòng {used_iteration})…"
                 self.store.append_activity(session, {"type": "status", "text": status_text})
                 yield {"type": "status", "text": status_text}
-                turn = self.stream_once(messages, use_tools=True)
+                turn = self.stream_once(messages, use_tools=True, cancel=cancel)
                 if turn.get("usage"):
                     last_usage = turn["usage"]
                     self.store.add_usage(session, turn["usage"])
@@ -458,7 +474,11 @@ class Agent:
                     yield {"type": "status", "text": "Đã chuyển phiên cũ sang định dạng tương thích"}
                     self.store.save(session)
                 for event in turn["events"]:
+                    if stopped():
+                        raise AgentCancelled()
                     yield event
+                if stopped():
+                    raise AgentCancelled()
                 calls = turn["tool_calls"]
                 assistant: Dict[str, Any] = {
                     "role": "assistant",
@@ -479,6 +499,8 @@ class Agent:
                         })
                     self.store.append(session, assistant)
                     for call, record in zip(calls, assistant["tool_calls"]):
+                        if stopped():
+                            raise AgentCancelled()
                         label = self._tool_label(call["name"], call["arguments"])
                         self.store.append_activity(session, {"type": "tool_start", "name": call["name"], "label": label})
                         yield {"type": "tool_start", "id": call["id"], "name": call["name"],
@@ -515,7 +537,11 @@ class Agent:
                         self.store.save(session)
                         yield {"type": "tool_end", "id": call["id"], "name": call["name"],
                                "result": output, "error": is_error, "duration_ms": duration}
+                    if stopped():
+                        raise AgentCancelled()
                     continue
+                if stopped():
+                    raise AgentCancelled()
                 self.store.append(session, assistant)
                 final_message = assistant
                 break
@@ -526,6 +552,21 @@ class Agent:
                     "reasoning": "", "tool_calls": [], "tool_results": [],
                 }
                 self.store.append(session, final_message)
+        except AgentCancelled:
+            # Drop pending tool calls so the saved session stays API-valid on the
+            # next turn; finished tool results and text history are preserved.
+            for msg in reversed(session.get("messages") or []):
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    pending_ids = {c.get("id") for c in msg["tool_calls"] if c.get("status") == "pending"}
+                    if pending_ids:
+                        msg["tool_calls"] = [c for c in msg["tool_calls"] if c.get("id") not in pending_ids]
+                        msg["tool_results"] = [r for r in (msg.get("tool_results") or [])
+                                               if r.get("id") not in pending_ids]
+                    break
+            self.store.append_activity(session, {"type": "status", "text": "Đã dừng bởi người dùng"})
+            self.store.save(session)
+            yield {"type": "status", "text": "Đã dừng"}
+            return
         except Exception as exc:
             message = f"Lỗi: {type(exc).__name__}: {exc}"
             self.store.append_activity(session, {"type": "error", "text": message})
