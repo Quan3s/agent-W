@@ -556,49 +556,59 @@
   // Large photos make the JSON session huge. Downscale on the client before
   // upload (animated GIFs and already-small images are left untouched).
   function prepareImage(file) {
+    // Always resolves: if canvas is unsupported/slow, send the original file.
     return new Promise((resolve) => {
-      if (file.type === 'image/gif' || file.size < 400_000 || typeof Image === 'undefined') {
-        resolve(file);
-        return;
-      }
-      const url = URL.createObjectURL(file);
-      const img = new Image();
-      img.onload = () => {
-        const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
-        if (scale === 1) { URL.revokeObjectURL(url); resolve(file); return; }
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(img.width * scale);
-        canvas.height = Math.round(img.height * scale);
-        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        canvas.toBlob((blob) => {
-          URL.revokeObjectURL(url);
-          resolve(blob || file);
-        }, 'image/jpeg', 0.85);
-      };
-      img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
-      img.src = url;
+      let done = false;
+      const finish = (value) => { if (!done) { done = true; resolve(value || file); } };
+      setTimeout(() => finish(file), 4000);
+      try {
+        if (file.type === 'image/gif' || file.size < 400_000 || typeof Image === 'undefined') {
+          finish(file);
+          return;
+        }
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+            if (scale === 1) { URL.revokeObjectURL(url); finish(file); return; }
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(img.width * scale);
+            canvas.height = Math.round(img.height * scale);
+            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+            if (typeof canvas.toBlob !== 'function') { URL.revokeObjectURL(url); finish(file); return; }
+            canvas.toBlob((blob) => { URL.revokeObjectURL(url); finish(blob); }, 'image/jpeg', 0.85);
+          } catch (err) { URL.revokeObjectURL(url); finish(file); }
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); finish(file); };
+        img.src = url;
+      } catch (err) { finish(file); }
     });
   }
 
   async function uploadFiles(files) {
     if (!files.length) return;
     const incoming = Array.from(files).filter((f) => {
-      if (f.size > 8 * 1024 * 1024) {
-        toast(`Bỏ qua ${f.name}: ảnh tối đa 8 MB`);
-        return false;
-      }
+      if (!f.size) { toast(`Bỏ qua ${f.name}: file rỗng`); return false; }
+      if (f.size > 8 * 1024 * 1024) { toast(`Bỏ qua ${f.name}: ảnh tối đa 8 MB`); return false; }
       return true;
     });
     if (!incoming.length) return;
-    const payload = await Promise.all(incoming.map(async (f) => {
-      const prepared = f.type.startsWith('image/') ? await prepareImage(f) : f;
-      return {
-        name: f.name,
-        type: prepared.type || f.type || 'application/octet-stream',
-        data: await readAsBase64(prepared),
-      };
-    }));
+    toast('Đang đính kèm…');
     try {
+      const payload = await Promise.all(incoming.map(async (f) => {
+        let prepared = f;
+        if (f.type.startsWith('image/')) {
+          try { prepared = await prepareImage(f); } catch (err) { prepared = f; }
+        }
+        const data = await readAsBase64(prepared);
+        if (!data) toast(`Cảnh báo: không đọc được ${f.name}`);
+        return {
+          name: f.name,
+          type: prepared.type || f.type || 'application/octet-stream',
+          data,
+        };
+      }));
       const res = await api('/api/upload', {
         method: 'POST',
         body: JSON.stringify({ session_id: state.session ? state.session.id : 'shared', files: payload }),
@@ -608,7 +618,7 @@
       updateSendButton();
       toast(`Đã đính kèm ${res.files.length} file`);
     } catch (err) {
-      toast('Upload lỗi: ' + err.message);
+      toast('Upload lỗi: ' + err.message, 5000);
     }
   }
 
@@ -831,11 +841,18 @@
       $('#modelMenu').classList.add('hidden');
       $('#fileMenu').classList.toggle('hidden');
     });
-    $('#uploadOption').addEventListener('click', () => { $('#fileMenu').classList.add('hidden'); $('#fileInput').click(); });
-    $('#imageOption').addEventListener('click', () => { $('#fileMenu').classList.add('hidden'); $('#imageInput').click(); });
+    // Both menu items reuse the same file input: that path is known to work on
+    // mobile browsers, where clicking a separate hidden input can be ignored.
+    const pickFiles = (imagesOnly) => {
+      const input = $('#fileInput');
+      input.accept = imagesOnly ? 'image/*' : '';
+      $('#fileMenu').classList.add('hidden');
+      input.click();
+    };
+    $('#uploadOption').addEventListener('click', () => pickFiles(false));
+    $('#imageOption').addEventListener('click', () => pickFiles(true));
     $('#modelOption').addEventListener('click', () => { $('#fileMenu').classList.add('hidden'); openModelMenu(); });
     $('#fileInput').addEventListener('change', (e) => { uploadFiles(e.target.files); e.target.value = ''; });
-    $('#imageInput').addEventListener('change', (e) => { uploadFiles(e.target.files); e.target.value = ''; });
     $('#lightboxClose').addEventListener('click', closeLightbox);
     $('#lightbox').addEventListener('click', (e) => { if (e.target.id === 'lightbox') closeLightbox(); });
     document.addEventListener('click', (e) => {
