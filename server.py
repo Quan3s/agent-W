@@ -169,8 +169,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         route = self._route()
         try:
-            if route == "/" or route == "/index.html":
-                return self._static("index.html")
+            if route in ("/", "/index.html", "/agent.html"):
+                # Keep the chat UI in its own file: other agents on this VM may
+                # overwrite web/index.html for unrelated projects.
+                return self._static("agent.html")
             if route.startswith("/api/"):
                 return self._api_get(route)
             return self._static(route.lstrip("/"))
@@ -231,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
         if root not in candidate.parents and candidate != root:
             return self._error("Forbidden", 403)
         if name in ("", "."):
-            candidate = root / "index.html"
+            candidate = root / "agent.html"
         if not candidate.is_file():
             return self._error("Not found", 404)
         ctype = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"

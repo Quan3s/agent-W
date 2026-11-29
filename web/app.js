@@ -513,6 +513,7 @@
     btn.title = state.busy ? 'Stop agent' : 'Send message';
     btn.setAttribute('aria-label', btn.title);
     btn.innerHTML = state.busy ? icon('stop') : icon('send');
+    $('#stopBtn')?.classList.toggle('hidden', !state.busy);
   }
 
   function autoGrow() {
@@ -859,6 +860,7 @@
       if (state.busy) stopAgent();
       else submit();
     });
+    $('#stopBtn')?.addEventListener('click', () => stopAgent());
     $('#prompt').addEventListener('input', () => {
       autoGrow();
       updateSendButton();
