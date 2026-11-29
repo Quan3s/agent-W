@@ -181,6 +181,46 @@ class Agent:
         )
         return urllib.request.urlopen(req, timeout=timeout)
 
+    @staticmethod
+    def _legacy_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Sanitise history from sessions saved by older builds.
+
+        Old transcripts can contain assistant tool-call turns without matching
+        tool replies, legacy attachment shapes or non-string content. Some
+        OpenAI-compatible gateways reject those with HTTP 400. This keeps the
+        conversation readable for the model without touching the saved JSON.
+        """
+        out: List[Dict[str, Any]] = []
+        for msg in messages or []:
+            role = msg.get("role")
+            if role == "system":
+                out.append({"role": "system", "content": str(msg.get("content") or "")})
+            elif role == "tool":
+                continue
+            elif role == "user":
+                content = msg.get("content")
+                if isinstance(content, list):
+                    parts: List[Dict[str, Any]] = []
+                    for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") == "text":
+                            parts.append({"type": "text", "text": str(part.get("text") or "")})
+                        elif part.get("type") == "image_url" and part.get("image_url"):
+                            parts.append(part)
+                    content = parts or ""
+                out.append({"role": "user", "content": content})
+            elif role == "assistant":
+                content = msg.get("content")
+                if isinstance(content, list):
+                    content = " ".join(
+                        str(p.get("text") or "") for p in content if isinstance(p, dict)
+                    )
+                out.append({"role": "assistant", "content": str(content or "")})
+        system = [m for m in out if m.get("role") == "system"]
+        rest = [m for m in out if m.get("role") != "system"]
+        return system + rest[-24:]
+
     def stream_once(self, messages: List[Dict[str, Any]], use_tools: bool = True) -> Dict[str, Any]:
         """One LLM round trip. Returns aggregated text/reasoning/tool_calls/usage."""
         model = str(self.config.get("model") or "").strip()
@@ -214,28 +254,41 @@ class Agent:
 
         result: Dict[str, Any] = {
             "text": "", "reasoning": "", "tool_calls": [], "usage": {}, "finish_reason": None,
-            "events": [],
+            "events": [], "legacy_repair": False,
         }
-        try:
-            resp = self._post(payload)
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")
-            if exc.code == 400 and "stream_options" in body and "stream_options" in payload:
-                payload.pop("stream_options")
-                try:
-                    resp = self._post(payload)
-                except urllib.error.HTTPError as exc2:
-                    raise RuntimeError(self._http_error(exc2)) from exc2
-            elif exc.code == 400 and "max_completion_tokens" in body and "max_completion_tokens" in payload:
-                payload.pop("max_completion_tokens")
-                try:
-                    resp = self._post(payload)
-                except urllib.error.HTTPError as exc2:
-                    raise RuntimeError(self._http_error(exc2)) from exc2
-            else:
-                raise RuntimeError(self._http_error(exc))
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Không kết nối được tới API: {exc.reason}")
+
+        # Retry HTTP 400 with progressively safer payloads. Old sessions saved by
+        # earlier builds are the usual cause (tool-call turns without tool
+        # replies, legacy attachment fields, unsupported streaming options).
+        variants: List[Dict[str, Any]] = [payload]
+        if "stream_options" in payload:
+            trimmed = dict(payload)
+            trimmed.pop("stream_options", None)
+            variants.append(trimmed)
+        if "max_completion_tokens" in payload:
+            trimmed = dict(variants[-1])
+            trimmed.pop("max_completion_tokens", None)
+            variants.append(trimmed)
+        legacy = dict(variants[-1])
+        legacy["messages"] = self._legacy_messages(messages)
+        variants.append(legacy)
+
+        resp = None
+        last_error = ""
+        for index, attempt in enumerate(variants):
+            try:
+                resp = self._post(attempt)
+                result["legacy_repair"] = index == len(variants) - 1
+                break
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", "replace")
+                last_error = self._http_error(exc)
+                if exc.code != 400:
+                    raise RuntimeError(last_error) from exc
+            except urllib.error.URLError as exc:
+                raise RuntimeError(f"Không kết nối được tới API: {exc.reason}") from exc
+        if resp is None:
+            raise RuntimeError(last_error or "API trả về HTTP 400")
 
         router = ThinkRouter()
         calls: Dict[int, Dict[str, Any]] = {}
@@ -381,10 +434,13 @@ class Agent:
         final_message: Optional[Dict[str, Any]] = None
         used_iteration = 0
         last_usage: Dict[str, Any] = {}
+        legacy_mode = bool(session.get("legacy_repair"))
         try:
             for iteration in range(max_iter):
                 used_iteration = iteration + 1
                 messages = self.build_messages(session)
+                if legacy_mode:
+                    messages = self._legacy_messages(messages)
                 status_text = "Đang suy nghĩ…" if iteration == 0 else f"Đang chạy tool (vòng {used_iteration})…"
                 self.store.append_activity(session, {"type": "status", "text": status_text})
                 yield {"type": "status", "text": status_text}
@@ -392,6 +448,14 @@ class Agent:
                 if turn.get("usage"):
                     last_usage = turn["usage"]
                     self.store.add_usage(session, turn["usage"])
+                    self.store.save(session)
+                if turn.get("legacy_repair") and not legacy_mode:
+                    legacy_mode = True
+                    session["legacy_repair"] = True
+                    self.store.append_activity(session, {
+                        "type": "status", "text": "Đã chuyển phiên cũ sang định dạng tương thích",
+                    })
+                    yield {"type": "status", "text": "Đã chuyển phiên cũ sang định dạng tương thích"}
                     self.store.save(session)
                 for event in turn["events"]:
                     yield event
