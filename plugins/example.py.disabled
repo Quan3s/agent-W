@@ -1,0 +1,30 @@
+# Rename to example.py to load this plugin.
+# A plugin exports TOOLS (OpenAI function schemas) and HANDLERS (name -> fn).
+
+NAME = "example"
+DESCRIPTION = "Adds a small add() tool to demonstrate the plugin API."
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "add_numbers",
+            "description": "Add two numbers and return the result.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "a": {"type": "number", "description": "First number"},
+                    "b": {"type": "number", "description": "Second number"},
+                },
+                "required": ["a", "b"],
+            },
+        },
+    }
+]
+
+
+def _add(args, ctx):
+    return str(float(args.get("a", 0)) + float(args.get("b", 0)))
+
+
+HANDLERS = {"add_numbers": _add}

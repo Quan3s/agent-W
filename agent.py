@@ -1,0 +1,503 @@
+"""OpenAI-compatible streaming client + tool-calling agent loop.
+
+Supports:
+  * custom OpenAI base URL / API key / model (set from the web UI)
+  * real tool-call loops with the OpenCode tool schemas
+  * reasoning streams (reasoning_content or <think>...</think> tags)
+  * token usage accounting
+  * skills, MCP tools and plugins through ToolRegistry
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+
+
+OPENERS = ["<think>", "<thinking>", "<reasoning>", "<scratchpad>"]
+CLOSERS = ["</think>", "</thinking>", "</reasoning>", "</scratchpad>"]
+CLOSE_FOR = dict(zip(OPENERS, CLOSERS))
+
+
+def _partial_tail(text: str, tokens: List[str]) -> int:
+    longest = 0
+    for token in tokens:
+        for n in range(1, len(token)):
+            if text.endswith(token[:n]):
+                longest = max(longest, n)
+    return longest
+
+
+class ThinkRouter:
+    """Route streamed text into normal content vs. hidden reasoning."""
+
+    def __init__(self) -> None:
+        self.buffer = ""
+        self.tag: Optional[str] = None
+
+    def feed(self, delta: str) -> tuple[str, str]:
+        if not delta:
+            return "", ""
+        self.buffer += delta
+        content: List[str] = []
+        reasoning: List[str] = []
+        guard = 0
+        while self.buffer and guard < 10000:
+            guard += 1
+            if self.tag is None:
+                found = [(self.buffer.find(op), op) for op in OPENERS if self.buffer.find(op) >= 0]
+                if found:
+                    pos, opener = min(found)
+                    if pos > 0:
+                        content.append(self.buffer[:pos])
+                        self.buffer = self.buffer[pos:]
+                        continue
+                    self.tag = opener
+                    self.buffer = self.buffer[len(opener):]
+                    continue
+                hold = _partial_tail(self.buffer, OPENERS)
+                if hold and len(self.buffer) == hold:
+                    break
+                if hold:
+                    content.append(self.buffer[:-hold])
+                    self.buffer = self.buffer[-hold:]
+                    break
+                content.append(self.buffer)
+                self.buffer = ""
+                break
+            closer = CLOSE_FOR.get(self.tag, "</think>")
+            pos = self.buffer.find(closer)
+            if pos >= 0:
+                reasoning.append(self.buffer[:pos])
+                self.buffer = self.buffer[pos + len(closer):]
+                self.tag = None
+                continue
+            hold = _partial_tail(self.buffer, [closer])
+            if hold and len(self.buffer) == hold:
+                break
+            if hold:
+                reasoning.append(self.buffer[:-hold])
+                self.buffer = self.buffer[-hold:]
+                break
+            reasoning.append(self.buffer)
+            self.buffer = ""
+            break
+        return "".join(content), "".join(reasoning)
+
+    def flush(self) -> tuple[str, str]:
+        rest = self.buffer
+        self.buffer = ""
+        if self.tag and rest:
+            return "", rest
+        return rest, ""
+
+
+class Agent:
+    def __init__(self, config: Dict[str, Any], store: Any, registry: Any):
+        self.config = config
+        self.store = store
+        self.registry = registry
+        self.app_dir = Path(__file__).resolve().parent
+
+    # --------------------------------------------------------------- settings
+    def _base_url(self) -> str:
+        base = str(self.config.get("base_url") or "").strip().rstrip("/")
+        if not base:
+            raise RuntimeError("Chưa cấu hình OpenAI Base URL. Mở Settings và điền vào.")
+        if base.endswith("/chat/completions"):
+            base = base[:-len("/chat/completions")]
+        if base.endswith("/v1"):
+            return base
+        return base + "/v1"
+
+    def _headers(self) -> Dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json",
+            "User-Agent": "termux-agent/1.0",
+        }
+        key = str(self.config.get("api_key") or "").strip()
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        extra = self.config.get("headers") or {}
+        if isinstance(extra, dict):
+            headers.update({str(k): str(v) for k, v in extra.items()})
+        return headers
+
+    def system_prompt(self) -> str:
+        path = self.app_dir / "assets" / "opencode_system_prompt.txt"
+        prompt = path.read_text(encoding="utf-8")
+        cwd = str(self.config.get("cwd") or self.registry.workspace)
+        is_git = "true" if (Path(cwd) / ".git").exists() else "false"
+        prompt = (prompt
+                  .replace("{{MODEL_NAME}}", str(self.config.get("model_name") or "Assistant"))
+                  .replace("{{MODEL_ID}}", str(self.config.get("model") or "custom"))
+                  .replace("{{DATE}}", datetime.date.today().isoformat())
+                  .replace("{{CWD}}", cwd)
+                  .replace("{{IS_GIT}}", is_git))
+        notes: List[str] = []
+        skills_index = self.registry.skills.index()
+        if skills_index:
+            notes.append(skills_index)
+        plugins = self.registry.plugins.list()
+        if plugins:
+            notes.append("Loaded plugins: " + ", ".join(
+                p.get("name", "?") for p in plugins if not p.get("error")))
+        notes.append(
+            "This agent is the Python/Termux build. Tools are exposed directly as OpenAI "
+            "function tools named e.g. shell, read, write, edit, glob, grep, webfetch, "
+            "websearch, execute (Node.js Code Mode), skill, subagent, question. Browser and "
+            "Railway tools are bridged through MCP servers when configured in ./mcp.json. "
+            "When using Code Mode, call tools directly (tools.shell({...})) or via "
+            "tools.opencode.shell({...}); both work."
+        )
+        extra = str(self.config.get("system_prompt_extra") or "").strip()
+        if extra:
+            notes.append(extra)
+        if notes:
+            prompt += "\n\n<system-reminder>\n" + "\n\n".join(notes) + "\n</system-reminder>\n"
+        return prompt
+
+    def build_messages(self, session: Dict[str, Any]) -> List[Dict[str, Any]]:
+        messages: List[Dict[str, Any]] = [
+            {"role": "system", "content": self.system_prompt()},
+        ]
+        stored = self.store.to_openai_messages(session)
+        # Do not send a second system message from the transcript.
+        messages.extend(m for m in stored if m.get("role") != "system")
+        return messages
+
+    # ------------------------------------------------------------ LLM streaming
+    def _post(self, payload: Dict[str, Any], timeout: int = 300):
+        url = self._base_url() + "/chat/completions"
+        req = urllib.request.Request(
+            url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=self._headers(), method="POST",
+        )
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def stream_once(self, messages: List[Dict[str, Any]], use_tools: bool = True) -> Dict[str, Any]:
+        """One LLM round trip. Returns aggregated text/reasoning/tool_calls/usage."""
+        model = str(self.config.get("model") or "").strip()
+        if not model:
+            raise RuntimeError("Chưa cấu hình Model name. Mở Settings và điền vào.")
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+        }
+        temp = self.config.get("temperature")
+        if temp not in (None, ""):
+            try:
+                payload["temperature"] = float(temp)
+            except (TypeError, ValueError):
+                pass
+        max_tokens = self.config.get("max_tokens")
+        if max_tokens not in (None, ""):
+            try:
+                payload["max_tokens"] = int(max_tokens)
+                payload["max_completion_tokens"] = int(max_tokens)
+            except (TypeError, ValueError):
+                pass
+        if use_tools:
+            tools = self.registry.definitions()
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+        if self.config.get("include_usage", True):
+            payload["stream_options"] = {"include_usage": True}
+
+        result: Dict[str, Any] = {
+            "text": "", "reasoning": "", "tool_calls": [], "usage": {}, "finish_reason": None,
+            "events": [],
+        }
+        try:
+            resp = self._post(payload)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")
+            if exc.code == 400 and "stream_options" in body and "stream_options" in payload:
+                payload.pop("stream_options")
+                try:
+                    resp = self._post(payload)
+                except urllib.error.HTTPError as exc2:
+                    raise RuntimeError(self._http_error(exc2)) from exc2
+            elif exc.code == 400 and "max_completion_tokens" in body and "max_completion_tokens" in payload:
+                payload.pop("max_completion_tokens")
+                try:
+                    resp = self._post(payload)
+                except urllib.error.HTTPError as exc2:
+                    raise RuntimeError(self._http_error(exc2)) from exc2
+            else:
+                raise RuntimeError(self._http_error(exc))
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Không kết nối được tới API: {exc.reason}")
+
+        router = ThinkRouter()
+        calls: Dict[int, Dict[str, Any]] = {}
+        with resp:
+            ctype = resp.headers.get("Content-Type", "")
+            if "text/event-stream" not in ctype:
+                raw = resp.read().decode("utf-8", "replace")
+                payload_json = None
+                try:
+                    payload_json = json.loads(raw)
+                except ValueError:
+                    for line in raw.splitlines():
+                        if line.startswith("data:"):
+                            try:
+                                payload_json = json.loads(line[5:].strip())
+                            except ValueError:
+                                continue
+                if payload_json:
+                    chunks = [payload_json]
+                else:
+                    raise RuntimeError("API trả về dữ liệu không phải SSE: " + raw[:500])
+            else:
+                chunks = self._iter_sse(resp)
+
+            for chunk in chunks:
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("usage"):
+                    result["usage"] = chunk["usage"] or {}
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                choice = choices[0] or {}
+                if choice.get("finish_reason"):
+                    result["finish_reason"] = choice["finish_reason"]
+                delta = choice.get("delta") or choice.get("message") or {}
+                if not isinstance(delta, dict):
+                    continue
+                explicit = delta.get("reasoning_content") or delta.get("reasoning")
+                if explicit:
+                    result["reasoning"] += str(explicit)
+                    result["events"].append({"type": "reasoning", "delta": str(explicit)})
+                content = delta.get("content")
+                if content:
+                    if isinstance(content, list):
+                        content = "".join(
+                            str(p.get("text", "")) for p in content
+                            if isinstance(p, dict) and p.get("type") == "text"
+                        )
+                    content = str(content)
+                    normal, thought = router.feed(content)
+                    if normal:
+                        result["text"] += normal
+                        result["events"].append({"type": "token", "delta": normal})
+                    if thought:
+                        result["reasoning"] += thought
+                        result["events"].append({"type": "reasoning", "delta": thought})
+                for tc in delta.get("tool_calls") or []:
+                    idx = int(tc.get("index") or 0)
+                    entry = calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["arguments"] += str(fn["arguments"])
+
+        tail_text, tail_thought = router.flush()
+        if tail_text:
+            result["text"] += tail_text
+            result["events"].append({"type": "token", "delta": tail_text})
+        if tail_thought:
+            result["reasoning"] += tail_thought
+            result["events"].append({"type": "reasoning", "delta": tail_thought})
+        for idx in sorted(calls):
+            entry = calls[idx]
+            args = entry["arguments"]
+            try:
+                parsed = json.loads(args) if args else {}
+            except ValueError:
+                parsed = {}
+            result["tool_calls"].append({
+                "id": entry["id"] or f"call_{idx}_{int(time.time() * 1000)}",
+                "name": entry["name"],
+                "arguments": parsed,
+            })
+        return result
+
+    @staticmethod
+    def _iter_sse(resp) -> Iterator[Dict[str, Any]]:
+        data_lines: List[str] = []
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if line == "":
+                if data_lines:
+                    payload = "\n".join(data_lines)
+                    data_lines = []
+                    if payload.strip() == "[DONE]":
+                        return
+                    try:
+                        yield json.loads(payload)
+                    except ValueError:
+                        continue
+                continue
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+            # ignore : comments, event:, id:, retry:
+        if data_lines:
+            payload = "\n".join(data_lines)
+            if payload.strip() != "[DONE]":
+                try:
+                    yield json.loads(payload)
+                except ValueError:
+                    pass
+
+    @staticmethod
+    def _http_error(exc: urllib.error.HTTPError) -> str:
+        body = exc.read().decode("utf-8", "replace")
+        try:
+            obj = json.loads(body)
+            message = (obj.get("error") or {}).get("message") if isinstance(obj.get("error"), dict) else obj.get("error")
+            if not message:
+                message = obj.get("message") or body
+        except ValueError:
+            message = body
+        return f"HTTP {exc.code}: {str(message)[:1500]}"
+
+    # -------------------------------------------------------------- main loop
+    def run(self, session: Dict[str, Any], text: str,
+            attachments: Optional[List[Dict[str, Any]]] = None) -> Iterator[Dict[str, Any]]:
+        attachments = attachments or []
+        user_msg: Dict[str, Any] = {"role": "user", "content": text, "attachments": attachments}
+        self.store.append(session, user_msg)
+        session["model"] = str(self.config.get("model") or "")
+        session["base_url"] = str(self.config.get("base_url") or "")
+        self.store.append_activity(session, {"type": "user", "text": text[:240]})
+        self.store.save(session)
+        self.store.append_activity(session, {"type": "status", "text": "Đang kết nối tới model…"})
+        yield {"type": "status", "text": "Đang kết nối tới model…"}
+
+        max_iter = max(1, min(int(self.config.get("max_iterations") or 30), 100))
+        final_message: Optional[Dict[str, Any]] = None
+        used_iteration = 0
+        last_usage: Dict[str, Any] = {}
+        try:
+            for iteration in range(max_iter):
+                used_iteration = iteration + 1
+                messages = self.build_messages(session)
+                status_text = "Đang suy nghĩ…" if iteration == 0 else f"Đang chạy tool (vòng {used_iteration})…"
+                self.store.append_activity(session, {"type": "status", "text": status_text})
+                yield {"type": "status", "text": status_text}
+                turn = self.stream_once(messages, use_tools=True)
+                if turn.get("usage"):
+                    last_usage = turn["usage"]
+                    self.store.add_usage(session, turn["usage"])
+                    self.store.save(session)
+                for event in turn["events"]:
+                    yield event
+                calls = turn["tool_calls"]
+                assistant: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": turn["text"],
+                    "reasoning": turn["reasoning"],
+                    "tool_calls": [],
+                    "tool_results": [],
+                }
+                if calls:
+                    for call in calls:
+                        assistant["tool_calls"].append({
+                            "id": call["id"],
+                            "name": call["name"],
+                            "arguments": call["arguments"],
+                            "status": "pending",
+                            "duration_ms": 0,
+                            "result": "",
+                        })
+                    self.store.append(session, assistant)
+                    for call, record in zip(calls, assistant["tool_calls"]):
+                        label = self._tool_label(call["name"], call["arguments"])
+                        self.store.append_activity(session, {"type": "tool_start", "name": call["name"], "label": label})
+                        yield {"type": "tool_start", "id": call["id"], "name": call["name"],
+                               "label": label, "args": call["arguments"]}
+                        started = time.time()
+                        side_events: List[Dict[str, Any]] = []
+
+                        def collect(kind: str, data: Dict[str, Any]) -> None:
+                            side_events.append({"type": kind, **data})
+
+                        output = self.registry.execute(call["name"], call["arguments"], emit=collect)
+                        duration = int((time.time() - started) * 1000)
+                        for side in side_events:
+                            summary = side.get("questions") or side.get("text") or side.get("message") or ""
+                            self.store.append_activity(session, {
+                                "type": side.get("type", "event"), "text": str(summary)[:300],
+                            })
+                            yield side
+                        is_error = output.startswith("TOOL ERROR") or output.startswith("CODE MODE ERROR") or output.startswith("MCP ERROR")
+                        record["status"] = "error" if is_error else "ok"
+                        record["duration_ms"] = duration
+                        record["result"] = output
+                        assistant["tool_results"].append({"id": call["id"], "content": output})
+                        self.store.append_activity(session, {
+                            "type": "tool_end", "name": call["name"], "error": is_error,
+                            "duration_ms": duration, "label": label,
+                        })
+                        self.store.save(session)
+                        yield {"type": "tool_end", "id": call["id"], "name": call["name"],
+                               "result": output, "error": is_error, "duration_ms": duration}
+                    continue
+                self.store.append(session, assistant)
+                final_message = assistant
+                break
+            else:
+                final_message = {
+                    "role": "assistant",
+                    "content": "Đã đạt giới hạn số vòng tool-call. Dừng lại để tránh lặp vô hạn.",
+                    "reasoning": "", "tool_calls": [], "tool_results": [],
+                }
+                self.store.append(session, final_message)
+        except Exception as exc:
+            message = f"Lỗi: {type(exc).__name__}: {exc}"
+            self.store.append_activity(session, {"type": "error", "text": message})
+            yield {"type": "error", "message": message}
+            final_message = {"role": "assistant", "content": message, "reasoning": "",
+                             "tool_calls": [], "tool_results": []}
+            self.store.append(session, final_message)
+
+        self.store.append_activity(session, {
+            "type": "done", "iterations": used_iteration,
+            "tokens": (session.get("totals") or {}).get("total_tokens", 0),
+        })
+        self.store.save(session)
+        usage = last_usage
+        totals = session.get("totals", {})
+        yield {"type": "usage", "usage": usage, "totals": totals, "iterations": used_iteration}
+        yield {"type": "done", "message": final_message or {}, "totals": totals}
+        yield {"type": "status", "text": ""}
+
+    @staticmethod
+    def _tool_label(name: str, args: Any) -> str:
+        if isinstance(args, dict):
+            for key in ("command", "path", "pattern", "query", "url", "id", "url", "prompt"):
+                if key in args and args[key]:
+                    value = str(args[key]).replace("\n", " ")
+                    return f"{name} · {value[:90]}"
+        return name
+
+    # --------------------------------------------------------------- subagent
+    def run_subagent(self, description: str, prompt: str, model: Optional[str] = None) -> str:
+        saved = self.config.get("model")
+        if model:
+            self.config["model"] = model
+        try:
+            messages = [
+                {"role": "system", "content": f"You are a subagent tasked with: {description}. Be concise."},
+                {"role": "user", "content": prompt},
+            ]
+            turn = self.stream_once(messages, use_tools=False)
+            return turn["text"] or "(no output from subagent)"
+        except Exception as exc:
+            return f"subagent failed: {exc}"
+        finally:
+            if model:
+                self.config["model"] = saved
