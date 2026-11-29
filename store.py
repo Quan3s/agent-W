@@ -142,6 +142,16 @@ class SessionStore:
                 elif content:
                     parts.append({"type": "text", "text": str(content)})
                 for att in msg.get("attachments", []):
+                    image_url = att.get("data_url")
+                    if isinstance(image_url, str) and image_url.startswith("data:image/"):
+                        parts.append({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": image_url,
+                                "detail": att.get("detail") or "auto",
+                            },
+                        })
+                        continue
                     body = att.get("inline")
                     if body is None:
                         continue

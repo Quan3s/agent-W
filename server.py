@@ -308,8 +308,15 @@ class Handler(BaseHTTPRequestHandler):
                 suffix += 1
             path.write_bytes(raw)
             rel = str(path.relative_to(self.state.app_dir))
+            mime = str(item.get("type") or "") or mimetypes.guess_type(name)[0] or "application/octet-stream"
             inline = None
-            if len(raw) < 200_000 and not str(item.get("type") or "").startswith("image/"):
+            data_url = None
+            if mime.startswith("image/"):
+                # Images are sent to the model as OpenAI `image_url` parts. Keep the
+                # data URL in the session so the conversation stays self-contained.
+                if len(raw) <= 8 * 1024 * 1024:
+                    data_url = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+            elif len(raw) < 200_000:
                 try:
                     inline = raw.decode("utf-8")[:20_000]
                 except UnicodeDecodeError:
@@ -319,8 +326,10 @@ class Handler(BaseHTTPRequestHandler):
                 "path": rel,
                 "absolute_path": str(path),
                 "size": len(raw),
-                "type": item.get("type") or "application/octet-stream",
+                "type": mime,
                 "inline": inline,
+                "data_url": data_url,
+                "detail": item.get("detail") or "auto",
                 "url": "/api/file?path=" + urllib.parse.quote(rel.replace("uploads/", "", 1)),
             })
         self._json({"ok": True, "files": saved})

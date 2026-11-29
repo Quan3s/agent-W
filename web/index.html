@@ -38,6 +38,7 @@
   <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
   <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></symbol>
   <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 16v3h14v-3"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m4 17 5-5 3.5 3.5L16 12l4 4"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></symbol>
   <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></symbol>
 </svg>
@@ -102,6 +103,7 @@
         <div class="composer-hint">Agent có thể chạy tool · gõ <code>/</code> để xem lệnh · dữ liệu lưu tại <code>./session</code></div>
       </div>
       <input type="file" id="fileInput" multiple hidden>
+      <input type="file" id="imageInput" accept="image/*" multiple hidden>
     </div>
   </main>
 </div>
@@ -109,6 +111,7 @@
 <div class="slash hidden" id="slashMenu"></div>
 <div class="popover hidden" id="fileMenu">
   <button id="uploadOption"><svg><use href="#i-upload"/></svg><span>Upload files</span></button>
+  <button id="imageOption"><svg><use href="#i-image"/></svg><span>Upload image</span></button>
   <button id="modelOption"><svg><use href="#i-spark"/></svg><span>Choose model</span></button>
 </div>
 <div class="popover hidden" id="modelMenu"></div>
@@ -162,6 +165,11 @@
   <div class="drawer-head"><h2>Activity</h2><button class="icon-btn" data-close="activityDrawer"><svg><use href="#i-close"/></svg></button></div>
   <div class="drawer-body" id="activityBody"></div>
 </aside>
+
+<div class="lightbox hidden" id="lightbox">
+  <button class="lightbox-close" id="lightboxClose" title="Close"><svg><use href="#i-close"/></svg></button>
+  <img id="lightboxImg" alt="Image preview">
+</div>
 
 <div class="toast hidden" id="toast"></div>
 

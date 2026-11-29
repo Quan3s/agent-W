@@ -87,8 +87,11 @@ Nếu server có tool trùng tên `playwright_browser_*` hoặc `railway-machine
 
 - Mỗi session là một file JSON trong `./session/<id>.json`: messages, reasoning,
   tool calls/results, activity, token totals. Đổi tên/xoá file là xoá session.
-- Nút **+** → upload file. File lưu trong `./uploads/<session>/`; file text được nhúng
-  vào message gửi cho model (tối đa 20k ký tự), file khác chỉ gửi đường dẫn.
+- Nút **+** → **Upload files** hoặc **Upload image**. File lưu trong `./uploads/<session>/`.
+- File text (< 200 KB) được nhúng vào message (tối đa 20k ký tự); file khác chỉ gửi
+  đường dẫn cho tool `read`.
+- Ảnh (≤ 8 MB) được gửi cho model dạng `image_url` (`data:` base64), tự resize ở
+  client nếu lớn, có thumbnail + xem full-size. Cần model hỗ trợ vision.
 - Gõ `/` trong ô nhập để mở menu lệnh: `/new`, `/clear`, `/settings`, `/model`,
   `/tools`, `/usage`, `/help` + toàn bộ skill.
 

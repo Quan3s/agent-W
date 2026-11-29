@@ -81,7 +81,7 @@ Biến môi trường hỗ trợ (tuỳ chọn): `AI_BASE_URL`, `AI_API_KEY`, `A
 | --- | --- |
 | Sidebar | Danh sách chat, tìm kiếm, xoá session, nút **New chat** |
 | Header | Chọn model, badge token (`prompt / completion · total`), Activity, theme, Settings |
-| Composer | Ô nhập; Enter gửi, Shift+Enter xuống dòng; nút **+** đính kèm file; mic nhập giọng nói |
+| Composer | Ô nhập; Enter gửi, Shift+Enter xuống dòng; nút **+** đính kèm file/ảnh; mic nhập giọng nói |
 | Trong lúc chạy | Thought process (reasoning stream), thẻ tool (đang chạy / xong / lỗi + thời gian + output), token stream |
 | Tools & skills | Xem 45 tool, skill, plugin, MCP server; nút **Reload all** |
 
@@ -100,9 +100,17 @@ Gõ `/` trong ô nhập để mở menu (dùng ↑/↓ và Enter):
 
 ### Upload file
 
-Bấm **+** → **Upload files** → chọn file. File lưu tại `uploads/<session-id>/`.
-File text (< 200 KB) được nhúng vào nội dung gửi cho model; file khác chỉ gửi kèm
-đường dẫn và có thể được agent đọc bằng tool `read`.
+Bấm **+** → **Upload files** (mọi loại file) hoặc **Upload image** (chỉ ảnh) → chọn file.
+File lưu tại `uploads/<session-id>/`.
+
+- File text (< 200 KB) được nhúng vào nội dung gửi cho model (tối đa 20.000 ký tự).
+- File khác chỉ gửi kèm đường dẫn và có thể được agent đọc bằng tool `read`.
+- Ảnh (PNG/JPG/GIF/WebP, tối đa 8 MB) được gửi dưới dạng `image_url` với dữ liệu
+  `data:...;base64` để model có thể **nhìn** ảnh. Ảnh > 400 KB được tự động resize
+  về tối đa 1600 px (JPEG quality 0.85) trước khi upload; GIF được giữ nguyên.
+  Model phải hỗ trợ multimodal (ví dụ `gpt-4o`, `gpt-4o-mini`) — nếu không, API sẽ
+  trả lỗi rõ ràng. Ảnh hiển thị thumbnail trong ô nhập và trong lịch sử chat;
+  bấm vào ảnh để xem full-size.
 
 ---
 

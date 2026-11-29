@@ -203,9 +203,16 @@
     const wrap = document.createElement('div');
     if (m.role === 'user') {
       wrap.className = 'msg user';
-      const files = (m.attachments || []).map((a) =>
-        `<span class="file-chip">${icon('file')}${esc(a.name || 'file')}</span>`).join('');
+      const files = (m.attachments || []).map((a) => {
+        if (isImage(a) && a.url) {
+          return `<button class="image-chip" type="button" data-preview="${esc(a.url)}"
+                    data-name="${esc(a.name || '')}"><img src="${esc(a.url)}" alt="${esc(a.name || 'image')}"></button>`;
+        }
+        return `<span class="file-chip">${icon('file')}${esc(a.name || 'file')}</span>`;
+      }).join('');
       wrap.innerHTML = `<div class="bubble">${esc(typeof m.content === 'string' ? m.content : JSON.stringify(m.content))}${files ? `<div class="files">${files}</div>` : ''}</div>`;
+      wrap.querySelectorAll('[data-preview]').forEach((btn) => btn.addEventListener('click', () =>
+        openLightbox(btn.dataset.preview, btn.dataset.name)));
       return wrap;
     }
     wrap.className = 'msg assistant';
@@ -484,7 +491,8 @@
     const text = $('#prompt').value.trim();
     if (!text && !state.pendingFiles.length) return;
     const attachments = state.pendingFiles.map((f) => ({
-      name: f.name, path: f.path, size: f.size, type: f.type, inline: f.inline, url: f.url,
+      name: f.name, path: f.path, size: f.size, type: f.type, inline: f.inline,
+      data_url: f.data_url, detail: f.detail, url: f.url,
     }));
     $('#prompt').value = '';
     state.pendingFiles = [];
@@ -499,9 +507,16 @@
     const row = $('#attachRow');
     row.innerHTML = '';
     state.pendingFiles.forEach((file, index) => {
+      const image = isImage(file);
       const chip = document.createElement('div');
-      chip.className = 'attach-chip';
-      chip.innerHTML = `${icon('file')}<span>${esc(file.name)}</span><button>${icon('close')}</button>`;
+      chip.className = 'attach-chip' + (image ? ' image' : '');
+      const thumb = image && file.url
+        ? `<img src="${esc(file.url)}" alt="" data-preview="${esc(file.url)}"
+             data-name="${esc(file.name || '')}">`
+        : icon('file');
+      chip.innerHTML = `${thumb}<span>${esc(file.name)}</span><button>${icon('close')}</button>`;
+      const preview = chip.querySelector('img[data-preview]');
+      if (preview) preview.addEventListener('click', () => openLightbox(preview.dataset.preview, preview.dataset.name));
       chip.querySelector('button').addEventListener('click', () => {
         state.pendingFiles.splice(index, 1);
         renderAttachments();
@@ -509,6 +524,24 @@
       });
       row.appendChild(chip);
     });
+  }
+
+  function isImage(file) {
+    const value = String(file && (file.type || file.name) || '').toLowerCase();
+    return value.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(value);
+  }
+
+  function openLightbox(url, name = '') {
+    const box = $('#lightbox');
+    if (!box || !url) return;
+    $('#lightboxImg').src = url;
+    $('#lightboxImg').alt = name || 'Image preview';
+    box.classList.remove('hidden');
+  }
+
+  function closeLightbox() {
+    const box = $('#lightbox');
+    if (box) { box.classList.add('hidden'); $('#lightboxImg').removeAttribute('src'); }
   }
 
   function readAsBase64(file) {
@@ -520,11 +553,51 @@
     });
   }
 
+  // Large photos make the JSON session huge. Downscale on the client before
+  // upload (animated GIFs and already-small images are left untouched).
+  function prepareImage(file) {
+    return new Promise((resolve) => {
+      if (file.type === 'image/gif' || file.size < 400_000 || typeof Image === 'undefined') {
+        resolve(file);
+        return;
+      }
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+        if (scale === 1) { URL.revokeObjectURL(url); resolve(file); return; }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((blob) => {
+          URL.revokeObjectURL(url);
+          resolve(blob || file);
+        }, 'image/jpeg', 0.85);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
+      img.src = url;
+    });
+  }
+
   async function uploadFiles(files) {
     if (!files.length) return;
-    const payload = await Promise.all(Array.from(files).map(async (f) => ({
-      name: f.name, type: f.type || 'application/octet-stream', data: await readAsBase64(f),
-    })));
+    const incoming = Array.from(files).filter((f) => {
+      if (f.size > 8 * 1024 * 1024) {
+        toast(`Bỏ qua ${f.name}: ảnh tối đa 8 MB`);
+        return false;
+      }
+      return true;
+    });
+    if (!incoming.length) return;
+    const payload = await Promise.all(incoming.map(async (f) => {
+      const prepared = f.type.startsWith('image/') ? await prepareImage(f) : f;
+      return {
+        name: f.name,
+        type: prepared.type || f.type || 'application/octet-stream',
+        data: await readAsBase64(prepared),
+      };
+    }));
     try {
       const res = await api('/api/upload', {
         method: 'POST',
@@ -759,8 +832,12 @@
       $('#fileMenu').classList.toggle('hidden');
     });
     $('#uploadOption').addEventListener('click', () => { $('#fileMenu').classList.add('hidden'); $('#fileInput').click(); });
+    $('#imageOption').addEventListener('click', () => { $('#fileMenu').classList.add('hidden'); $('#imageInput').click(); });
     $('#modelOption').addEventListener('click', () => { $('#fileMenu').classList.add('hidden'); openModelMenu(); });
     $('#fileInput').addEventListener('change', (e) => { uploadFiles(e.target.files); e.target.value = ''; });
+    $('#imageInput').addEventListener('change', (e) => { uploadFiles(e.target.files); e.target.value = ''; });
+    $('#lightboxClose').addEventListener('click', closeLightbox);
+    $('#lightbox').addEventListener('click', (e) => { if (e.target.id === 'lightbox') closeLightbox(); });
     document.addEventListener('click', (e) => {
       if (!e.target.closest('#fileMenu') && !e.target.closest('#attachBtn')) $('#fileMenu').classList.add('hidden');
       if (!e.target.closest('#modelMenu') && !e.target.closest('#modelBtn')) $('#modelMenu').classList.add('hidden');
@@ -818,6 +895,7 @@
     });
     $$('[data-close]').forEach((btn) => btn.addEventListener('click', closeModals));
     $('#backdrop').addEventListener('click', closeModals);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeLightbox(); });
     $$('#toolTabs button').forEach((btn) => btn.addEventListener('click', () => renderToolsTab(btn.dataset.tab)));
 
     $('#openSidebar').addEventListener('click', () => $('#app').classList.remove('sidebar-closed'));
