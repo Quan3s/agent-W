@@ -32,9 +32,11 @@ Mở **Settings** trên giao diện (hoặc sửa `config.json`):
 
 - `assets/opencode_system_prompt.txt`: system prompt **nguyên bản** của OpenCode v2.3.0
   (có placeholder `{{MODEL_ID}}`, `{{DATE}}`, `{{CWD}}` được thay lúc chạy).
-- `assets/opencode_tools.json`: **41 tool schema nguyên bản** của OpenCode v2.3.0
-  (`shell`, `read`, `write`, `edit`, `glob`, `grep`, `webfetch`, `websearch`, `skill`,
-  `subagent`, `question`, `execute`, 24 tool `playwright_browser_*`, 4 tool `railway-machine_*`).
+- `assets/opencode_tools.json`: **45 tool schema** được gộp từ các bản capture thật của
+  `opencode2api` (41 tool OpenCode v2.3.0 + `patch` từ capture v2 + `bash`, `task`,
+  `todowrite` từ capture v1): `shell`/`bash`, `read`, `write`, `edit`, `patch`,
+  `glob`, `grep`, `webfetch`, `websearch`, `skill`, `subagent`/`task`, `todowrite`,
+  `question`, `execute`, 24 tool `playwright_browser_*`, 4 tool `railway-machine_*`.
 - Một `<system-reminder>` được nối thêm để map các tool này sang implementation Python.
 
 Các tool browser/Railway sẽ được forward sang MCP server nếu bạn cấu hình; nếu không

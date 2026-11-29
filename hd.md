@@ -83,7 +83,7 @@ Biến môi trường hỗ trợ (tuỳ chọn): `AI_BASE_URL`, `AI_API_KEY`, `A
 | Header | Chọn model, badge token (`prompt / completion · total`), Activity, theme, Settings |
 | Composer | Ô nhập; Enter gửi, Shift+Enter xuống dòng; nút **+** đính kèm file; mic nhập giọng nói |
 | Trong lúc chạy | Thought process (reasoning stream), thẻ tool (đang chạy / xong / lỗi + thời gian + output), token stream |
-| Tools & skills | Xem 41 tool, skill, plugin, MCP server; nút **Reload all** |
+| Tools & skills | Xem 45 tool, skill, plugin, MCP server; nút **Reload all** |
 
 ### Lệnh slash
 
@@ -111,11 +111,15 @@ File text (< 200 KB) được nhúng vào nội dung gửi cho model; file khác
 Repo có sẵn:
 
 - `assets/opencode_system_prompt.txt` — system prompt nguyên bản OpenCode v2.3.0
-- `assets/opencode_tools.json` — **41 tool schema** nguyên bản
+- `assets/opencode_tools.json` — **45 tool schema**, gộp từ các bản capture thật của
+  `opencode2api`: 41 tool OpenCode v2.3.0 + `patch` (capture v2) + `bash`, `task`,
+  `todowrite` (capture v1).
 
-Các tool chạy trực tiếp bằng Python: `shell`, `read`, `write`, `edit`, `glob`,
-`grep`, `webfetch`, `websearch`, `skill`, `subagent`, `question`, `execute`,
-`patch`, `task`, `todowrite`, `todoread`, ...
+Các tool chạy trực tiếp bằng Python: `shell`, `bash`, `read`, `write`, `edit`,
+`patch`, `glob`, `grep`, `webfetch`, `websearch`, `skill`, `subagent`, `task`,
+`todowrite`, `question`, `execute`, ... (`bash` là alias của `shell` với timeout
+tính bằng mili-giây; `task` là alias của `subagent`; `todowrite` lưu danh sách
+công việc dùng chung trong phiên).
 
 Các tool browser (`playwright_browser_*`) và Railway (`railway-machine_*`) được
 forward sang MCP server nếu bạn cấu hình; nếu không sẽ trả thông báo

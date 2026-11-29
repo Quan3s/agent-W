@@ -54,6 +54,8 @@ class ToolRegistry:
         self.config = config
         self.emit = emit or (lambda *_a, **_k: None)
         self.agent = agent
+        # Shared todo state used by the official OpenCode `todowrite` tool.
+        self.todos: List[Dict[str, Any]] = []
         path = self.app_dir / "assets" / "opencode_tools.json"
         self.schemas: List[Dict[str, Any]] = json.loads(path.read_text(encoding="utf-8"))
         self.native = {
@@ -144,6 +146,17 @@ class ToolRegistry:
         out = (proc.stdout or "") + (proc.stderr or "")
         return clip(f"{out}\n[exit code: {proc.returncode}]", MAX_OUTPUT)
 
+    def tool_bash(self, args: Dict[str, Any], emit: Callable) -> str:
+        """OpenCode 1.x alias of `shell`. Its timeout is expressed in ms."""
+        forwarded = dict(args or {})
+        timeout = forwarded.get("timeout")
+        if timeout not in (None, ""):
+            try:
+                forwarded["timeout"] = max(1, int(float(timeout) / 1000))
+            except (TypeError, ValueError):
+                forwarded.pop("timeout", None)
+        return self.tool_shell(forwarded, emit)
+
     # ------------------------------------------------------------------- read
     def tool_read(self, args: Dict[str, Any], emit: Callable) -> str:
         path = self._resolve(args.get("path", ""))
@@ -231,6 +244,116 @@ class ToolRegistry:
             path.write_text("".join(pieces), encoding="utf-8")
             return f"Edited {path} ({count} replacement{'s' if count > 1 else ''})"
         return "oldString was not found in the file"
+
+    # ------------------------------------------------------------------ patch
+    def tool_patch(self, args: Dict[str, Any], emit: Callable) -> str:
+        """Apply the official OpenCode patch envelope (Add/Update/Move/Delete)."""
+        text = str(args.get("patchText") or "").replace("\r\n", "\n")
+        lines = text.split("\n")
+        if lines and lines[0].strip().startswith("```"):
+            lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+        try:
+            begin = next(i for i, l in enumerate(lines) if l.strip() == "*** Begin Patch")
+            end = next(i for i, l in enumerate(lines)
+                       if l.strip() == "*** End Patch" and i > begin)
+        except StopIteration:
+            return "Invalid patch: missing '*** Begin Patch' / '*** End Patch' markers"
+        body = lines[begin + 1:end]
+        changed: List[str] = []
+        i = 0
+        while i < len(body):
+            head = body[i].strip()
+            if not head:
+                i += 1
+                continue
+            if head.startswith("*** Add File:"):
+                rel = head.split(":", 1)[1].strip()
+                i += 1
+                content: List[str] = []
+                while i < len(body) and not body[i].strip().startswith("***"):
+                    line = body[i]
+                    content.append(line[1:] if line.startswith("+") else "")
+                    i += 1
+                path = self._resolve(rel)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("\n".join(content) + ("\n" if content else ""), encoding="utf-8")
+                changed.append("added " + rel)
+                continue
+            if head.startswith("*** Delete File:"):
+                rel = head.split(":", 1)[1].strip()
+                path = self._resolve(rel)
+                if path.is_file():
+                    path.unlink()
+                    changed.append("deleted " + rel)
+                else:
+                    changed.append("skip delete (missing) " + rel)
+                i += 1
+                continue
+            if head.startswith("*** Update File:"):
+                rel = head.split(":", 1)[1].strip()
+                i += 1
+                move_to = None
+                if i < len(body) and body[i].strip().startswith("*** Move to:"):
+                    move_to = body[i].strip().split(":", 1)[1].strip()
+                    i += 1
+                path = self._resolve(rel)
+                if not path.is_file():
+                    return f"File not found: {path}"
+                file_lines = path.read_text(encoding="utf-8").split("\n")
+                hunks: List[tuple[str, List[str]]] = []
+                while i < len(body) and not body[i].strip().startswith("***"):
+                    if body[i].startswith("@@"):
+                        context = body[i][2:].strip()
+                        ops: List[str] = []
+                        i += 1
+                        while (i < len(body) and not body[i].strip().startswith("***")
+                               and not body[i].startswith("@@")):
+                            ops.append(body[i])
+                            i += 1
+                        hunks.append((context, ops))
+                    else:
+                        i += 1
+                search_from = 0
+                for context, ops in hunks:
+                    idx = -1
+                    if context:
+                        for j in range(search_from, len(file_lines)):
+                            if file_lines[j].strip() == context or context in file_lines[j]:
+                                idx = j
+                                break
+                    if idx < 0:
+                        removed = [op[1:] for op in ops if op.startswith("-")]
+                        if removed:
+                            for j in range(search_from, len(file_lines)):
+                                if file_lines[j:j + len(removed)] == removed:
+                                    idx = j
+                                    break
+                    if idx < 0:
+                        return f"Patch context not found in {rel}: {context!r}"
+                    cursor = idx + 1 if context else idx
+                    for op in ops:
+                        if op.startswith("-"):
+                            if cursor < len(file_lines):
+                                file_lines.pop(cursor)
+                        elif op.startswith("+"):
+                            file_lines.insert(cursor, op[1:])
+                            cursor += 1
+                        else:
+                            cursor += 1
+                    search_from = max(0, cursor - 1)
+                path.write_text("\n".join(file_lines), encoding="utf-8")
+                if move_to:
+                    dest = self._resolve(move_to)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    path.replace(dest)
+                    changed.append(f"updated {rel} -> {move_to}")
+                else:
+                    changed.append("updated " + rel)
+                continue
+            return f"Invalid patch header: {head}"
+        return "Patch applied: " + "; ".join(changed) if changed else "Patch applied (no changes)"
 
     # ------------------------------------------------------------------- glob
     def tool_glob(self, args: Dict[str, Any], emit: Callable) -> str:
@@ -363,6 +486,44 @@ class ToolRegistry:
             prompt=str(args.get("prompt") or ""),
             model=str(args.get("model") or "") or None,
         )
+
+    def tool_task(self, args: Dict[str, Any], emit: Callable) -> str:
+        """OpenCode 1.x alias of `subagent` (supports subagent_type / task_id)."""
+        description = str(args.get("description") or "task")
+        kind = str(args.get("subagent_type") or "")
+        if kind:
+            description = f"{description} [{kind}]"
+        result = self.tool_subagent({
+            "description": description,
+            "prompt": str(args.get("prompt") or ""),
+            "model": str(args.get("model") or ""),
+        }, emit)
+        if args.get("task_id"):
+            result += f"\n[task_id: {args['task_id']}]"
+        return result
+
+    # -------------------------------------------------------------- todo list
+    def tool_todowrite(self, args: Dict[str, Any], emit: Callable) -> str:
+        """Create/update the shared todo list for the current session."""
+        todos = args.get("todos")
+        if not isinstance(todos, list):
+            return "todos must be an array"
+        clean: List[Dict[str, Any]] = []
+        for item in todos:
+            if not isinstance(item, dict):
+                continue
+            content = str(item.get("content") or "").strip()
+            if not content:
+                continue
+            clean.append({
+                "content": content,
+                "status": str(item.get("status") or "pending"),
+                "priority": str(item.get("priority") or "medium"),
+            })
+        self.todos = clean
+        emit("todos", {"todos": clean})
+        lines = [f"- [{t['status']}] {t['content']} ({t['priority']})" for t in clean]
+        return "Todo list updated:\n" + ("\n".join(lines) if lines else "(empty)")
 
     # --------------------------------------------------------- image generate
     def tool_experimental_image_generate(self, args: Dict[str, Any], emit: Callable) -> str:

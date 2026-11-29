@@ -429,6 +429,12 @@ class Agent:
                         duration = int((time.time() - started) * 1000)
                         for side in side_events:
                             summary = side.get("questions") or side.get("text") or side.get("message") or ""
+                            if side.get("type") == "todos":
+                                todos = side.get("todos") or []
+                                summary = ", ".join(
+                                    f"[{t.get('status', '?')}] {t.get('content', '')}"
+                                    for t in todos[:8] if isinstance(t, dict)
+                                )
                             self.store.append_activity(session, {
                                 "type": side.get("type", "event"), "text": str(summary)[:300],
                             })

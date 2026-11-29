@@ -398,6 +398,14 @@
         live.querySelector('.tools').appendChild(q);
         break;
       }
+      case 'todos': {
+        const todos = Array.isArray(data.todos) ? data.todos : [];
+        pushActivity({
+          type: 'todos', ts: Date.now() / 1000,
+          text: todos.map((t) => `[${t.status || 'pending'}] ${t.content || ''}`).join(', '),
+        });
+        break;
+      }
       case 'usage':
         updateTokenBadge(data.totals);
         state.live.dataset.usage = JSON.stringify(data.totals || {});
@@ -444,6 +452,7 @@
       done: ['spark', 'Turn complete', ''],
       token: ['spark', 'Streaming', ''],
       reasoning: ['brain', 'Thinking', ''],
+      todos: ['check', 'Todo list updated', item.text || ''],
     };
     const [ic, title, text] = map[item.type] || ['bolt', item.type || 'event', item.text || ''];
     const row = document.createElement('div');
