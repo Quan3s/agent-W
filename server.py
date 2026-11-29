@@ -77,6 +77,13 @@ class AppState:
         if not event:
             return False
         event.set()
+        # Unblock a stream that is waiting for the next LLM token.
+        response = getattr(event, "response", None)
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
         return True
 
     def end_cancel(self, sid: str, event: threading.Event) -> None:

@@ -272,6 +272,8 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospac
 .composer-icon:hover { background: var(--hover); }
 .composer-icon svg { width: 19px; height: 19px; }
 .composer-icon.mic { color: var(--muted); }
+.composer-icon.image-btn { color: var(--muted); }
+.file-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .composer-icon.stop-btn { color: #ef4444; background: rgba(239, 68, 68, .12); }
 .composer-icon.stop-btn:hover { background: rgba(239, 68, 68, .22); }
 .send-btn {

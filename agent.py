@@ -300,6 +300,8 @@ class Agent:
 
         router = ThinkRouter()
         calls: Dict[int, Dict[str, Any]] = {}
+        if cancel is not None:
+            cancel.response = resp
         with resp:
             ctype = resp.headers.get("Content-Type", "")
             if "text/event-stream" not in ctype:
@@ -428,6 +430,18 @@ class Agent:
         return f"HTTP {exc.code}: {str(message)[:1500]}"
 
     # -------------------------------------------------------------- main loop
+    @staticmethod
+    def _cleanup_cancelled(session: Dict[str, Any]) -> None:
+        """Keep a stopped session API-valid by removing unfinished tool calls."""
+        for msg in reversed(session.get("messages") or []):
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                pending_ids = {c.get("id") for c in msg["tool_calls"] if c.get("status") == "pending"}
+                if pending_ids:
+                    msg["tool_calls"] = [c for c in msg["tool_calls"] if c.get("id") not in pending_ids]
+                    msg["tool_results"] = [r for r in (msg.get("tool_results") or [])
+                                           if r.get("id") not in pending_ids]
+                break
+
     def run(self, session: Dict[str, Any], text: str,
             attachments: Optional[List[Dict[str, Any]]] = None,
             cancel: Optional[threading.Event] = None) -> Iterator[Dict[str, Any]]:
@@ -552,22 +566,22 @@ class Agent:
                     "reasoning": "", "tool_calls": [], "tool_results": [],
                 }
                 self.store.append(session, final_message)
-        except AgentCancelled:
-            # Drop pending tool calls so the saved session stays API-valid on the
-            # next turn; finished tool results and text history are preserved.
-            for msg in reversed(session.get("messages") or []):
-                if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                    pending_ids = {c.get("id") for c in msg["tool_calls"] if c.get("status") == "pending"}
-                    if pending_ids:
-                        msg["tool_calls"] = [c for c in msg["tool_calls"] if c.get("id") not in pending_ids]
-                        msg["tool_results"] = [r for r in (msg.get("tool_results") or [])
-                                               if r.get("id") not in pending_ids]
-                    break
+        except (AgentCancelled, OSError, ValueError) as exc:
+            # Closing the LLM response to interrupt it can surface as a read
+            # error; treat that as a normal user stop.
+            if not stopped() and not isinstance(exc, AgentCancelled):
+                raise
+            self._cleanup_cancelled(session)
             self.store.append_activity(session, {"type": "status", "text": "Đã dừng bởi người dùng"})
             self.store.save(session)
             yield {"type": "status", "text": "Đã dừng"}
             return
         except Exception as exc:
+            if stopped():
+                self._cleanup_cancelled(session)
+                self.store.save(session)
+                yield {"type": "status", "text": "Đã dừng"}
+                return
             message = f"Lỗi: {type(exc).__name__}: {exc}"
             self.store.append_activity(session, {"type": "error", "text": message})
             yield {"type": "error", "message": message}

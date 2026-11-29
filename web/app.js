@@ -892,6 +892,8 @@
     };
     $('#uploadOption').addEventListener('click', () => pickFiles(false));
     $('#imageOption').addEventListener('click', () => pickFiles(true));
+    // Direct camera/images shortcut: no menu, works with one tap on mobile.
+    $('#imageBtn')?.addEventListener('click', (e) => { e.stopPropagation(); pickFiles(true); });
     $('#modelOption').addEventListener('click', () => { $('#fileMenu').classList.add('hidden'); openModelMenu(); });
     $('#fileInput').addEventListener('change', (e) => { uploadFiles(e.target.files); e.target.value = ''; });
     $('#lightboxClose').addEventListener('click', closeLightbox);
@@ -899,6 +901,10 @@
     document.addEventListener('click', (e) => {
       if (!e.target.closest('#fileMenu') && !e.target.closest('#attachBtn')) $('#fileMenu').classList.add('hidden');
       if (!e.target.closest('#modelMenu') && !e.target.closest('#modelBtn')) $('#modelMenu').classList.add('hidden');
+    });
+    // Esc interrupts the running agent, like the CLI shortcut.
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.busy) { stopAgent(); e.preventDefault(); }
     });
 
     $('#modelBtn').addEventListener('click', openModelMenu);
