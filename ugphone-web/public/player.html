@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UGPhone player</title>
+<style>
+html,body{margin:0;background:#000;width:100%;height:100%;overflow:hidden}
+#view{width:100%;height:100%}
+#msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#94a3b8;font:12px system-ui;text-align:center;padding:12px}
+canvas,video{width:100%!important;height:100%!important;object-fit:contain}
+</style>
+</head>
+<body>
+<div id="view"></div>
+<div id="msg">Đang khởi tạo…</div>
+<script src="/vendor/bgs-sdk.js"></script>
+<script>
+(function(){
+  const msg=document.getElementById('msg');
+  function post(type,data){try{parent.postMessage({__ugplayer:true,type,data},'*')}catch(e){}}
+  function say(t){msg.textContent=t;msg.style.display=t?'flex':'none'}
+  function deviceInfoFrom(s){
+    const i=s.resultInfo||{};
+    return {padCode:s.padCode||i.padCode||'',resultCode:0,resultInfo:{
+      sessionId:i.sessionId||'',userId:i.userId??-1,gateway:i.gateway||{},
+      merchantInfo:i.merchantInfo||{},webControlList:i.webControlList||[],
+      controlList:i.controlList||[],webRtcControlList:[],remoteList:[],
+      streamModeList:['4'],h5RuleList:[]
+    }};
+  }
+  let rf=null,ready=false;
+  function start(session){
+    try{
+      if(typeof window.redfinger?.play!=='function')throw new Error('Không nạp được SDK');
+      rf=window.redfinger;
+      rf.config.httpsURL='/vendor/';
+      const info=deviceInfoFrom(session);
+      const events=['redfinger_connected','firstFrame','reconnect_start','reconnect_success','reconnect_end'];
+      rf.emitter=rf.emitter||{on:function(){}};
+      events.forEach(ev=>rf.emitter.on(ev,()=>post('event',{ev})));
+      rf.onOpen=(code)=>{post('open',{code});if(code===102||code===0)say('')};
+      rf.onErrorMessage=(code)=>{post('error',{code});say('Lỗi kết nối: '+code)};
+      rf.play('view',-1,'',info);
+      ready=true;
+      say('');
+    }catch(e){say(e.message);post('fatal',{message:e.message})}
+  }
+  window.addEventListener('message',(e)=>{
+    const d=e.data;
+    if(!d||d.__ugctl!==true)return;
+    if(d.type==='start'){start(d.session);return}
+    if(!ready||!rf)return;
+    if(d.type==='key')rf.sendCommand(d.code);
+    else if(d.type==='text')rf.sendInputString(d.text);
+    else if(d.type==='touch')rf.sendTouchMulti(d.action,d.points);
+    else if(d.type==='quality')rf.setupVideoQuality?.(-1,rf.config.bitrate,d.fps);
+    else if(d.type==='stop'){try{rf.destory()}catch{};ready=false}
+  });
+  post('ready',{});
+})();
+</script>
+</body>
+</html>

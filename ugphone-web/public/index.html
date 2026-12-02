@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>UGPhone Remote Grid</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="dot"></span> UGPhone <b>Remote Grid</b></div>
+  <div class="top-actions">
+    <span id="status" class="status">Sẵn sàng</span>
+    <button id="addCookieBtn" class="btn primary">+ Thêm cookie</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-title">Thiết bị đã lưu <span id="cookieCount" class="badge">0</span></div>
+    <div id="cookieList" class="cookie-list"></div>
+    <div class="side-hint">Cookie được lưu trong localStorage của trình duyệt này.</div>
+  </aside>
+
+  <main class="main">
+    <div class="toolbar">
+      <input id="search" class="search" placeholder="Tìm thiết bị theo tên / id…" autocomplete="off">
+      <button id="refreshBtn" class="btn">⟳ Tải lại tất cả</button>
+      <label class="switch"><input type="checkbox" id="autoRefresh"> Tự làm mới 60s</label>
+    </div>
+    <div id="grid" class="grid"></div>
+    <div id="empty" class="empty">
+      <div class="empty-icon">📱</div>
+      <h2>Chưa có thiết bị</h2>
+      <p>Thêm cookie UGPhone để hiện danh sách máy dạng lưới.</p>
+      <button class="btn primary" onclick="document.getElementById('addCookieBtn').click()">+ Thêm cookie đầu tiên</button>
+    </div>
+  </main>
+</div>
+
+<!-- Modal thêm/sửa cookie -->
+<div id="cookieModal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3 id="modalTitle">Thêm cookie</h3>
+      <button class="icon-btn" data-close="cookieModal">✕</button>
+    </div>
+    <label>Tên thiết bị (tên gợi nhớ)
+      <input id="cookieName" class="input" placeholder="Ví dụ: Máy chính, Máy phụ…">
+    </label>
+    <label>Cookie (JSON object hoặc chuỗi cookie)
+      <textarea id="cookieValue" class="input textarea" spellcheck="false" placeholder='{"UGPHONE-Token":"…","UGPHONE-ID":"…","UGPHONE-PUBLICKEY":"…","ugBrowserId":"…"}'></textarea>
+    </label>
+    <div id="cookieError" class="error"></div>
+    <div class="modal-actions">
+      <button class="btn" data-close="cookieModal">Hủy</button>
+      <button id="saveCookieBtn" class="btn primary">Lưu</button>
+    </div>
+  </div>
+</div>
+
+<script src="/vendor/bgs-sdk.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

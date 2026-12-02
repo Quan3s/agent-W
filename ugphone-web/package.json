@@ -1,0 +1,16 @@
+{
+  "name": "ugphone-web",
+  "version": "1.0.0",
+  "description": "UGPhone remote device grid with cookie manager and decoded video",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": ["ugphone", "remote", "web"],
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "flatbuffers": "^25.9.23",
+    "ws": "^8.23.1"
+  }
+}
