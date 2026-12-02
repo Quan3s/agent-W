@@ -9,6 +9,16 @@
   const icon = (name, cls = '') => `<svg class="${cls}"><use href="#i-${name}"/></svg>`;
   const fmtNum = (n) => n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : String(n || 0);
 
+  function isMobileDevice() {
+    const ua = navigator.userAgent || '';
+    if (/Android|iPhone|iPad|iPod|Mobile|Windows Phone|Opera Mini/i.test(ua)) return true;
+    // iPadOS reports Macintosh but exposes touch points.
+    if (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1) return true;
+    const coarse = window.matchMedia?.('(pointer: coarse)').matches;
+    const fine = window.matchMedia?.('(pointer: fine)').matches;
+    return Boolean(coarse && !fine);
+  }
+
   const state = {
     config: {}, sessions: [], session: null, commands: [],
     busy: false, controller: null, pendingFiles: [],
@@ -872,7 +882,12 @@
         if (e.key === 'Enter') { runSlash(state.slashItems[state.slashIndex].id); e.preventDefault(); return; }
         if (e.key === 'Escape') { hideSlash(); e.preventDefault(); return; }
       }
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+      // Mobile: Enter inserts a newline (send with the button).
+      // Desktop: Enter sends, Shift+Enter inserts a newline.
+      if (e.key === 'Enter' && !e.shiftKey && !isMobileDevice()) {
+        e.preventDefault();
+        submit();
+      }
     });
 
     $('#attachBtn').addEventListener('click', (e) => {
