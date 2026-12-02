@@ -5,7 +5,6 @@
   "model_name": "Termux Agent",
   "temperature": 0.7,
   "max_tokens": 8192,
-  "max_iterations": 30,
   "cwd": ".",
   "system_prompt_extra": "",
   "include_usage": true,

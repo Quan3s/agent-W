@@ -23,8 +23,10 @@ Mở **Settings** trên giao diện (hoặc sửa `config.json`):
 | API Key | Gửi dưới dạng `Authorization: Bearer ...` |
 | Model | Tên model, bấm **Load models** để lấy từ `/v1/models` |
 | Workspace | Thư mục gốc cho tool `shell`, `read`, `write`, `edit`, `glob`, `grep` |
-| Max tool loops | Giới hạn vòng lặp agent (mặc định 30) |
 | Extra system prompt | Thêm instruction của bạn sau system prompt của OpenCode |
+
+Agent không giới hạn số vòng tool-call: nó chạy tới khi có câu trả lời cuối
+hoặc tới khi bạn bấm **Stop** / nhấn `Esc`.
 
 `Test connection` gửi một request nhỏ không stream để kiểm tra base URL/key/model.
 

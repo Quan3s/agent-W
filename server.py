@@ -39,7 +39,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "model_name": os.environ.get("AI_MODEL_NAME", "Assistant"),
     "temperature": 0.7,
     "max_tokens": 8192,
-    "max_iterations": 30,
     "cwd": str(APP_DIR),
     "system_prompt_extra": "",
     "include_usage": True,
@@ -107,6 +106,8 @@ class AppState:
         for key in allowed:
             if key in incoming:
                 self.config[key] = incoming[key]
+        # Tool-call loops are unlimited now; drop the legacy setting.
+        self.config.pop("max_iterations", None)
         self.config["cwd"] = str(self.config.get("cwd") or self.app_dir)
         self.registry.workspace = str(Path(self.config["cwd"]).resolve())
         self.config_path.write_text(

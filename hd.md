@@ -63,7 +63,7 @@ Biến môi trường hỗ trợ (tuỳ chọn): `AI_BASE_URL`, `AI_API_KEY`, `A
 | API Key | khóa API của bạn (gửi dưới dạng `Authorization: Bearer ...`) |
 | Model | `gpt-4o-mini`, `llama-3.3-70b`, ... bấm **Load models** để lấy danh sách |
 | Display name | tên hiển thị trên giao diện |
-| Temperature / Max tokens / Max tool loops | 0.7 / 8192 / 30 |
+| Temperature / Max tokens | 0.7 / 8192 |
 | Workspace directory | thư mục gốc cho `shell`, `read`, `write`, `edit`, `glob`, `grep` |
 | Extra system prompt | instruction bổ sung nối sau system prompt của OpenCode |
 
@@ -128,6 +128,18 @@ Các tool chạy trực tiếp bằng Python: `shell`, `bash`, `read`, `write`, 
 `todowrite`, `question`, `execute`, ... (`bash` là alias của `shell` với timeout
 tính bằng mili-giây; `task` là alias của `subagent`; `todowrite` lưu danh sách
 công việc dùng chung trong phiên).
+
+### Subagent thật
+
+`subagent` và `task` tạo một **agent con thật sự**: context mới, có tool, có vòng
+lặp tool-call riêng, chạy tới khi xong rồi trả một báo cáo cuối về agent cha.
+Agent con được lưu thành session JSON riêng (ẩn khỏi sidebar) và có thể chạy tiếp
+bằng `sessionID` / `task_id` mà tool trả về. Có hai loại:
+
+- `explore` — chỉ đọc: `read`, `glob`, `grep`, `webfetch`, `websearch`, `skill`.
+- `general` — đầy đủ tool, trừ `subagent`/`task` để chống đệ quy.
+
+Bấm **Stop** hoặc `Esc` ở agent cha sẽ dừng luôn agent con.
 
 Các tool browser (`playwright_browser_*`) và Railway (`railway-machine_*`) được
 forward sang MCP server nếu bạn cấu hình; nếu không sẽ trả thông báo

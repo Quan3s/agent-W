@@ -458,16 +458,19 @@ class Agent:
         self.store.append_activity(session, {"type": "status", "text": "Đang kết nối tới model…"})
         yield {"type": "status", "text": "Đang kết nối tới model…"}
 
-        max_iter = max(1, min(int(self.config.get("max_iterations") or 30), 100))
+        # No hard cap on tool-call rounds: the agent keeps working until it
+        # produces a final answer or the user stops it.
+        iteration = 0
         final_message: Optional[Dict[str, Any]] = None
         used_iteration = 0
         last_usage: Dict[str, Any] = {}
         legacy_mode = bool(session.get("legacy_repair"))
         try:
-            for iteration in range(max_iter):
+            while True:
                 if stopped():
                     raise AgentCancelled()
                 used_iteration = iteration + 1
+                iteration += 1
                 messages = self.build_messages(session)
                 if legacy_mode:
                     messages = self._legacy_messages(messages)
@@ -525,6 +528,11 @@ class Agent:
                         def collect(kind: str, data: Dict[str, Any]) -> None:
                             side_events.append({"type": kind, **data})
 
+                        # Subagents read the per-run cancel event from the emitter
+                        # so stopping the parent also stops the child.
+                        collect.cancel = cancel  # type: ignore[attr-defined]
+                        collect.session = session  # type: ignore[attr-defined]
+
                         output = self.registry.execute(call["name"], call["arguments"], emit=collect)
                         duration = int((time.time() - started) * 1000)
                         for side in side_events:
@@ -559,13 +567,6 @@ class Agent:
                 self.store.append(session, assistant)
                 final_message = assistant
                 break
-            else:
-                final_message = {
-                    "role": "assistant",
-                    "content": "Đã đạt giới hạn số vòng tool-call. Dừng lại để tránh lặp vô hạn.",
-                    "reasoning": "", "tool_calls": [], "tool_results": [],
-                }
-                self.store.append(session, final_message)
         except (AgentCancelled, OSError, ValueError) as exc:
             # Closing the LLM response to interrupt it can surface as a read
             # error; treat that as a normal user stop.
@@ -610,19 +611,131 @@ class Agent:
         return name
 
     # --------------------------------------------------------------- subagent
-    def run_subagent(self, description: str, prompt: str, model: Optional[str] = None) -> str:
-        saved = self.config.get("model")
+    SUBAGENT_TYPES: Dict[str, Dict[str, Any]] = {
+        "explore": {
+            "prompt": (
+                "You are an 'explore' subagent: a fast, read-only codebase explorer. "
+                "Use glob/grep/read (and web tools when useful) to find files, symbols and "
+                "call sites, then answer the task with concrete file paths and line "
+                "references. Do not modify files, do not run shell commands and do not "
+                "ask the user questions. Return one concise final report."
+            ),
+            "allowed": {"read", "glob", "grep", "webfetch", "websearch", "skill"},
+        },
+        "general": {
+            "prompt": (
+                "You are a 'general' subagent working in a fresh context. Complete the "
+                "task autonomously with the available tools: read and edit files, run "
+                "commands, and verify your work. Do not spawn more subagents and do not "
+                "ask the user questions. When finished, return one final message that "
+                "summarises what you did and what the parent agent needs to know."
+            ),
+            "exclude": {"subagent", "task", "question"},
+        },
+    }
+
+    def run_subagent(self, description: str, prompt: str, model: Optional[str] = None,
+                     agent_type: str = "general", emit: Any = None,
+                     session_id: Optional[str] = None) -> str:
+        text, _child_id = self._run_subagent(
+            description=description, prompt=prompt, model=model,
+            agent_type=agent_type, emit=emit, session_id=session_id,
+        )
+        return text
+
+    def _run_subagent(self, description: str, prompt: str, model: Optional[str] = None,
+                      agent_type: str = "general", emit: Any = None,
+                      session_id: Optional[str] = None) -> tuple[str, str]:
+        """Run a real child agent (tools enabled) in its own persisted session."""
+        from tools import ToolRegistry  # local import avoids a startup cycle
+
+        description = str(description or "subagent").strip() or "subagent"
+        prompt = str(prompt or "").strip() or description
+        requested = str(agent_type or "general").strip().lower()
+        preset = self.SUBAGENT_TYPES.get(requested) or self.SUBAGENT_TYPES["general"]
+        agent_kind = requested if requested in self.SUBAGENT_TYPES else "general"
+        cancel = getattr(emit, "cancel", None)
+        parent = getattr(emit, "session", None) or {}
+
+        child: Optional[Dict[str, Any]] = None
+        if session_id:
+            try:
+                child = self.store.get(str(session_id))
+            except ValueError:
+                child = None
+            # Only a persisted subagent session can be resumed.
+            if child and not child.get("subagent"):
+                child = None
+        if child:
+            info = child.get("subagent") or {}
+            stored_kind = str(info.get("type") or "")
+            if stored_kind in self.SUBAGENT_TYPES:
+                agent_kind = stored_kind
+                preset = self.SUBAGENT_TYPES[stored_kind]
+        else:
+            child = self.store.create(
+                title=f"[{agent_kind}] {description}"[:60],
+                meta={"model": model or self.config.get("model"),
+                      "base_url": self.config.get("base_url")},
+            )
+            child["subagent"] = {"type": agent_kind, "description": description}
+            if parent.get("id"):
+                child["parent_id"] = parent["id"]
+            self.store.save(child)
+
+        cfg = dict(self.config)
         if model:
-            self.config["model"] = model
+            cfg["model"] = model
+        extra = str(cfg.get("system_prompt_extra") or "").strip()
+        cfg["system_prompt_extra"] = "\n\n".join(part for part in (
+            extra,
+            preset["prompt"],
+            f"Subagent task: {description}",
+        ) if part)
+
+        child_registry = ToolRegistry(
+            self.registry.app_dir, self.registry.workspace,
+            self.registry.mcp, self.registry.skills, self.registry.plugins,
+            cfg, agent=None,
+            allowed_tools=preset.get("allowed"),
+            exclude_tools=preset.get("exclude"),
+        )
+        child_agent = Agent(cfg, self.store, child_registry)
+        child_registry.agent = child_agent
+        child_id = str(child["id"])
+
+        def child_emit(kind: str, data: Dict[str, Any]) -> None:
+            if not emit:
+                return
+            payload = dict(data or {})
+            if kind in ("tool_start", "tool_end"):
+                payload["id"] = f"{child_id}:{payload.get('id') or ''}"
+                label = payload.get("label") or payload.get("name") or ""
+                payload["label"] = f"[{agent_kind}] {label}"
+            elif kind == "status":
+                payload["text"] = f"[{agent_kind}] {payload.get('text') or ''}".strip()
+            emit(kind, payload)
+
+        result_text = ""
         try:
-            messages = [
-                {"role": "system", "content": f"You are a subagent tasked with: {description}. Be concise."},
-                {"role": "user", "content": prompt},
-            ]
-            turn = self.stream_once(messages, use_tools=False)
-            return turn["text"] or "(no output from subagent)"
+            for event in child_agent.run(child, prompt, cancel=cancel):
+                etype = event.get("type")
+                if etype == "done":
+                    message = event.get("message") or {}
+                    if message.get("content"):
+                        result_text = str(message["content"])
+                elif etype in ("tool_start", "tool_end", "status", "todos", "question"):
+                    child_emit(etype, event)
+                elif etype == "error":
+                    result_text = str(event.get("message") or "subagent failed")
         except Exception as exc:
-            return f"subagent failed: {exc}"
-        finally:
-            if model:
-                self.config["model"] = saved
+            result_text = f"subagent failed: {type(exc).__name__}: {exc}"
+
+        if not result_text.strip():
+            for message in reversed(child.get("messages") or []):
+                if message.get("role") == "assistant" and str(message.get("content") or "").strip():
+                    result_text = str(message["content"])
+                    break
+        if not result_text.strip():
+            result_text = "(subagent stopped)" if cancel is not None and cancel.is_set() else "(no output from subagent)"
+        return result_text, child_id

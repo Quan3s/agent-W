@@ -747,7 +747,6 @@
     $('#cfgModelName').value = c.model_name || 'Assistant';
     $('#cfgTemp').value = c.temperature ?? 0.7;
     $('#cfgMaxTokens').value = c.max_tokens ?? 8192;
-    $('#cfgLoops').value = c.max_iterations ?? 30;
     $('#cfgCwd').value = c.cwd || '';
     $('#cfgExtra').value = c.system_prompt_extra || '';
     $('#cfgTheme').value = c.theme || 'dark';
@@ -763,7 +762,6 @@
       model_name: $('#cfgModelName').value.trim() || 'Assistant',
       temperature: Number($('#cfgTemp').value || 0.7),
       max_tokens: Number($('#cfgMaxTokens').value || 8192),
-      max_iterations: Number($('#cfgLoops').value || 30),
       cwd: $('#cfgCwd').value.trim(),
       system_prompt_extra: $('#cfgExtra').value,
       theme: $('#cfgTheme').value,

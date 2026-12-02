@@ -88,6 +88,10 @@ class SessionStore:
                 continue
             if not isinstance(data, dict) or "id" not in data:
                 continue
+            # Subagent sessions are persisted for task_id/sessionID resumes but
+            # stay out of the main chat list.
+            if data.get("subagent") or data.get("parent_id"):
+                continue
             out.append({
                 "id": data["id"],
                 "title": data.get("title") or "New chat",

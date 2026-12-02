@@ -45,7 +45,8 @@ class ToolRegistry:
     def __init__(self, app_dir: str | Path, workspace: str | Path,
                  mcp: Any, skills: Any, plugins: Any,
                  config: Dict[str, Any], emit: Optional[Callable] = None,
-                 agent: Any = None):
+                 agent: Any = None, allowed_tools: Optional[set] = None,
+                 exclude_tools: Optional[set] = None):
         self.app_dir = Path(app_dir).resolve()
         self.workspace = str(Path(workspace).resolve() if workspace else self.app_dir)
         self.mcp = mcp
@@ -54,6 +55,9 @@ class ToolRegistry:
         self.config = config
         self.emit = emit or (lambda *_a, **_k: None)
         self.agent = agent
+        # Restrict the toolset for subagents (`explore` is read-only).
+        self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
+        self.exclude_tools = set(exclude_tools or ())
         # Shared todo state used by the official OpenCode `todowrite` tool.
         self.todos: List[Dict[str, Any]] = []
         path = self.app_dir / "assets" / "opencode_tools.json"
@@ -67,26 +71,33 @@ class ToolRegistry:
     def _schema_names(self) -> List[str]:
         return [t.get("function", {}).get("name", "") for t in self.schemas]
 
+    def tool_allowed(self, name: str) -> bool:
+        if name in self.exclude_tools:
+            return False
+        if self.allowed_tools is not None and name not in self.allowed_tools:
+            return False
+        return True
+
     # ------------------------------------------------------------------ tools
     def definitions(self) -> List[Dict[str, Any]]:
         tools: List[Dict[str, Any]] = []
         seen = set()
         for schema in self.schemas:
             name = schema.get("function", {}).get("name")
-            if name and name not in seen:
+            if name and name not in seen and self.tool_allowed(name):
                 tools.append(schema)
                 seen.add(name)
         try:
             for schema in self.mcp.tools():
                 name = schema.get("function", {}).get("name")
-                if name and name not in seen:
+                if name and name not in seen and self.tool_allowed(name):
                     tools.append(schema)
                     seen.add(name)
         except Exception:
             pass
         for schema in self.plugins.tools:
             name = schema.get("function", {}).get("name")
-            if name and name not in seen:
+            if name and name not in seen and self.tool_allowed(name):
                 tools.append(schema)
                 seen.add(name)
         return tools
@@ -94,6 +105,9 @@ class ToolRegistry:
     def execute(self, name: str, args: Dict[str, Any], emit: Optional[Callable] = None) -> str:
         args = args or {}
         emitter = emit or self.emit
+        if not self.tool_allowed(name):
+            return (f"Tool '{name}' is not available to this subagent. "
+                    f"Use one of its allowed tools or report that it cannot do this.")
         try:
             if name in self.native:
                 result = self.native[name](args, emitter)
@@ -481,26 +495,29 @@ class ToolRegistry:
     def tool_subagent(self, args: Dict[str, Any], emit: Callable) -> str:
         if not self.agent:
             return "Subagent unavailable: agent context is not initialised."
-        return self.agent.run_subagent(
+        text, child_id = self.agent._run_subagent(
             description=str(args.get("description") or "subagent"),
             prompt=str(args.get("prompt") or ""),
             model=str(args.get("model") or "") or None,
+            agent_type=str(args.get("agent") or "general"),
+            emit=emit,
+            session_id=str(args.get("sessionID") or "") or None,
         )
+        return f"{text}\n\n[subagent session: {child_id}]"
 
     def tool_task(self, args: Dict[str, Any], emit: Callable) -> str:
         """OpenCode 1.x alias of `subagent` (supports subagent_type / task_id)."""
-        description = str(args.get("description") or "task")
-        kind = str(args.get("subagent_type") or "")
-        if kind:
-            description = f"{description} [{kind}]"
-        result = self.tool_subagent({
-            "description": description,
-            "prompt": str(args.get("prompt") or ""),
-            "model": str(args.get("model") or ""),
-        }, emit)
-        if args.get("task_id"):
-            result += f"\n[task_id: {args['task_id']}]"
-        return result
+        if not self.agent:
+            return "Subagent unavailable: agent context is not initialised."
+        text, child_id = self.agent._run_subagent(
+            description=str(args.get("description") or "task"),
+            prompt=str(args.get("prompt") or ""),
+            model=str(args.get("model") or "") or None,
+            agent_type=str(args.get("subagent_type") or "general"),
+            emit=emit,
+            session_id=str(args.get("task_id") or "") or None,
+        )
+        return f"{text}\n\n[task_id: {child_id}]"
 
     # -------------------------------------------------------------- todo list
     def tool_todowrite(self, args: Dict[str, Any], emit: Callable) -> str:
